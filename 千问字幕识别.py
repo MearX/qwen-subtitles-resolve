@@ -432,7 +432,8 @@ def apply_replacements(cues):
     for b, e, t in cues:
         for a, c in pairs:
             t = t.replace(a, c)
-        res.append((b, e, t))
+        if t.strip():
+            res.append((b, e, t))
     return res
 
 
@@ -476,7 +477,7 @@ def text_to_cues(text):
 
 
 # ───────────────────────── 在线更新 ─────────────────────────
-VERSION = "1.0"
+VERSION = "1.1"
 UPDATE_REPO = "MearX/qwen-subtitles-resolve"  # 打包脚本会填成 "用户名/仓库名"；留空表示开发版，不更新
 SCRIPT_PATH = os.path.expanduser("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/"
                                  "Fusion/Scripts/Utility/Qwen Subtitles.py")
@@ -758,7 +759,19 @@ class Reporter(object):
 
     def preview(self, line):
         _print("[千问字幕] 识别: " + line)
-        self._append("preview", line)
+        if not self.itm:
+            return
+        try:  # 识别过程中每段文字实时加一行到表格里
+            m = re.match(r"\[([\d:]+)\]\s*(.*)", line, re.S)
+            tree = self.itm["tree"]
+            it = tree.NewItem()
+            it.Text[0] = "·"
+            it.Text[1] = m.group(1) if m else ""
+            it.Text[2] = ""
+            it.Text[3] = (m.group(2) if m else line).replace("\n", " ")
+            tree.AddTopLevelItem(it)
+        except Exception:
+            pass
 
     def reset(self):
         self.t0 = time.time()
@@ -768,7 +781,11 @@ class Reporter(object):
         for k in ("audio", "wav", "json", "srt"):
             self._set("f_" + k, "")
         self._set("log", "")
-        self._set("preview", "")
+        try:
+            self.itm["tree"].Clear()
+            self.itm["tree"].SetHeaderLabels(["段", "起始", "", "识别内容（实时）"])
+        except Exception:
+            pass
         self.progress(0.0, "")
 
 
@@ -833,7 +850,6 @@ def run(opts, rep):
             pass
     # 最终字幕清单替换掉“实时识别”区，方便逐条核对
     rep.cues = cues
-    rep._set("preview", cues_to_text(cues))
     rep.progress(1.0, "完成")
     rep.log("完成：%d 条字幕。可直接在右侧校对修改，改完点「应用到时间线」。" % len(cues))
     return srt
@@ -902,9 +918,24 @@ def show_ui():
                 ui.VGroup({"Weight": 0.35}, [ui.Label({"Text": "运行日志", "Weight": 0}),
                                              ui.TextEdit({"ID": "log", "ReadOnly": True, "Weight": 1})]),
                 ui.VGroup({"Weight": 0.65}, [
-                    ui.Label({"Text": "字幕校对（识别完成后可直接改文字；格式：开始 --> 结束 | 文字；删掉整行=删这条字幕）",
-                              "Weight": 0}),
-                    ui.TextEdit({"ID": "preview", "ReadOnly": True, "Weight": 1})]),
+                    ui.Label({"ID": "editlabel", "Text": "识别内容（实时）", "Weight": 0}),
+                    ui.Tree({"ID": "tree", "ColumnCount": 4, "Weight": 1,
+                             "Events": {"ItemChanged": True, "ItemDoubleClicked": True, "ItemClicked": True,
+                                        "CurrentItemChanged": True, "ItemActivated": True},
+                             "RootIsDecorated": False, "AlternatingRowColors": True,
+                             "SelectionMode": "ExtendedSelection"}),
+                    ui.HGroup({"ID": "frbar", "Weight": 0}, [
+                        ui.Label({"Text": "查找", "Weight": 0.07}),
+                        ui.LineEdit({"ID": "find", "Weight": 0.25, "PlaceholderText": "如：啊"}),
+                        ui.Label({"Text": "替换为", "Weight": 0.1}),
+                        ui.LineEdit({"ID": "repl", "Weight": 0.25, "PlaceholderText": "留空=删除"}),
+                        ui.Button({"ID": "r_all", "Text": "全部替换", "Weight": 0.15, "Enabled": False}),
+                        ui.Button({"ID": "r_next", "Text": "查找下一个", "Weight": 0.18, "Enabled": False})]),
+                    ui.HGroup({"ID": "frbar2", "Weight": 0}, [
+                        ui.CheckBox({"ID": "remember", "Text": "记住这条替换（以后识别自动应用）", "Weight": 0.5}),
+                        ui.Button({"ID": "r_del", "Text": "删除选中行", "Weight": 0.2, "Enabled": False}),
+                        ui.Button({"ID": "r_undo", "Text": "撤销", "Weight": 0.15, "Enabled": False})]),
+                ]),
             ]),
             ui.HGroup({"Weight": 0}, [
                 ui.CheckBox({"ID": "autosave", "Text": "修改后自动保存 SRT", "Checked": True, "Weight": 0.3}),
@@ -933,7 +964,7 @@ def show_ui():
     rep = Reporter(itm)
     rep.reset()
     rep._set("status", "")
-    state = {"running": False, "srt": "", "editable": False}
+    state = {"running": False, "srt": "", "editable": False, "cues": [], "undo": [], "refreshing": False}
 
     def ticker():
         while state["running"]:
@@ -943,11 +974,13 @@ def show_ui():
     def work(opts):
         try:
             state["srt"] = run(opts, rep)
-            itm["preview"].ReadOnly = False
-            itm["save"].Enabled = True
-            itm["apply"].Enabled = True
+            state["cues"] = [list(c) for c in rep.cues]
+            state["undo"] = []
+            show_editor()
+            for w in ("save", "apply", "r_all", "r_next", "r_del"):
+                itm[w].Enabled = True
             state["editable"] = True
-            itm["savestat"].Text = "已识别 %d 条，可在上面直接修改" % len(rep.cues)
+            itm["savestat"].Text = "已识别 %d 条。双击「字幕」列的文字即可修改（时间码不能改）" % len(state["cues"])
         except Exception as ex:
             if rep.cur_step:
                 rep.step(rep.cur_step, "error", str(ex)[:200])
@@ -984,9 +1017,9 @@ def show_ui():
         save_conf(c2)
         rep.reset()
         state["editable"] = False
-        itm["preview"].ReadOnly = True
-        itm["save"].Enabled = False
-        itm["apply"].Enabled = False
+        itm["editlabel"].Text = "识别内容（实时）"
+        for w in ("save", "apply", "r_all", "r_next", "r_del", "r_undo"):
+            itm[w].Enabled = False
         itm["go"].Enabled = False
         state["running"] = True
         rep.running = True
@@ -1002,26 +1035,190 @@ def show_ui():
                 except Exception:
                     pass
 
+    # ── 校对表格：数据放在 state["cues"]，表格只显示；只有「字幕」列可改 ──
+    TEXT_COL = 3
+
+    def show_editor():
+        itm["editlabel"].Text = "字幕校对（双击「字幕」列修改文字；时间码只读）"
+        tree = itm["tree"]
+        try:
+            tree.SetHeaderLabels(["序号", "开始", "结束", "字幕"])
+            for i, w in enumerate((50, 110, 110, 420)):
+                tree.ColumnWidth[i] = w
+        except Exception:
+            pass
+        refresh_tree()
+
+    def refresh_tree(select=None):
+        tree = itm["tree"]
+        state["refreshing"] = True
+        try:
+            tree.Clear()
+            for i, (b, e, t) in enumerate(state["cues"]):
+                it = tree.NewItem()
+                it.Text[0] = str(i + 1)
+                it.Text[1] = _ts(b)
+                it.Text[2] = _ts(e)
+                it.Text[3] = t
+                try:
+                    it.Flags = {"ItemIsSelectable": True, "ItemIsEnabled": True, "ItemIsEditable": True}
+                except Exception:
+                    pass
+                tree.AddTopLevelItem(it)
+                if select is not None and i == select:
+                    try:
+                        tree.SetCurrentItem(it)
+                    except Exception:
+                        pass
+        finally:
+            state["refreshing"] = False
+
+    def push_undo():
+        state["undo"].append([list(c) for c in state["cues"]])
+        del state["undo"][:-30]
+        itm["r_undo"].Enabled = True
+
     def do_save(quiet=False):
         if not state["srt"]:
             return None
-        cues, bad = text_to_cues(itm["preview"].PlainText)
+        cues = [(b, e, t.strip()) for b, e, t in state["cues"] if t.strip()]
         if not cues:
-            itm["savestat"].Text = "⚠ 没有可保存的字幕（格式不对？）"
+            itm["savestat"].Text = "⚠ 没有可保存的字幕"
             return None
         write_srt(cues, state["srt"])
         rep.cues = cues
-        msg = "已保存 %d 条  %s" % (len(cues), time.strftime("%H:%M:%S"))
-        if bad:
-            msg += "  ⚠ 第 %s 行格式不对，已忽略" % ",".join(str(x) for x in bad[:5])
-        itm["savestat"].Text = msg
+        itm["savestat"].Text = "已保存 %d 条  %s" % (len(cues), time.strftime("%H:%M:%S"))
         if not quiet:
             rep.log("SRT 已保存：%s（%d 条）" % (state["srt"], len(cues)))
         return cues
 
-    def on_edit(ev):
+    def autosave():
         if state["editable"] and itm["autosave"].Checked:
             do_save(quiet=True)
+
+    def on_item_changed(ev):
+        if state["refreshing"] or not state["editable"]:
+            return
+        try:
+            it, col = ev["item"], ev["column"]
+            idx = int(it.Text[0]) - 1
+            cue = state["cues"][idx]
+        except Exception:
+            return
+        if col == TEXT_COL:
+            new = it.Text[3]
+            if new != cue[2]:
+                push_undo()
+                cue[2] = new
+                autosave()
+        else:  # 时间码、序号不允许改：立刻还原
+            state["refreshing"] = True
+            try:
+                it.Text[1] = _ts(cue[0])
+                it.Text[2] = _ts(cue[1])
+                it.Text[0] = str(idx + 1)
+            finally:
+                state["refreshing"] = False
+            itm["savestat"].Text = "时间码不能修改（只能改「字幕」列）"
+
+    def on_dbl(ev):
+        try:
+            itm["tree"].EditItem(ev["item"], TEXT_COL)
+        except Exception:
+            pass
+
+    def count_matches(q):
+        return sum(c[2].count(q) for c in state["cues"]) if q else 0
+
+    def on_find_changed(ev):
+        q = itm["find"].Text
+        if q and state["editable"]:
+            n = sum(1 for c in state["cues"] if q in c[2])
+            itm["savestat"].Text = "找到 %d 处（%d 条字幕）" % (count_matches(q), n)
+
+    def on_replace_all(ev):
+        q, r = itm["find"].Text, itm["repl"].Text
+        if not state["editable"] or not q:
+            itm["savestat"].Text = "请先在「查找」里填要找的词"
+            return
+        total = count_matches(q)
+        if not total:
+            itm["savestat"].Text = "没有找到「%s」" % q
+            return
+        push_undo()
+        out = []
+        for b, e, t in state["cues"]:
+            t2 = t.replace(q, r)
+            if t2.strip():
+                out.append([b, e, t2])
+        dropped = len(state["cues"]) - len(out)
+        state["cues"] = out
+        refresh_tree()
+        if itm["remember"].Checked:
+            _remember(q, r)
+        autosave()
+        itm["savestat"].Text = "已替换 %d 处%s%s" % (
+            total, "，删空了 %d 条字幕" % dropped if dropped else "", "；已记入替换表" if itm["remember"].Checked else "")
+
+    def _remember(q, r):
+        os.makedirs(CONF_DIR, exist_ok=True)
+        line = "%s=%s" % (q, r)
+        try:
+            with open(REPL_FILE, "r", encoding="utf-8") as f:
+                if line in [x.strip() for x in f]:
+                    return
+        except Exception:
+            pass
+        with open(REPL_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def on_find_next(ev):
+        q = itm["find"].Text
+        if not q or not state["editable"]:
+            return
+        cues = state["cues"]
+        start = state.get("find_pos", -1) + 1
+        for k in range(len(cues)):
+            i = (start + k) % len(cues)
+            if q in cues[i][2]:
+                state["find_pos"] = i
+                refresh_tree(select=i)
+                itm["savestat"].Text = "第 %d 条：%s" % (i + 1, cues[i][2])
+                return
+        itm["savestat"].Text = "没有找到「%s」" % q
+
+    def selected_indexes():
+        idxs = []
+        try:
+            its = itm["tree"].SelectedItems()
+            its = list(its.values()) if isinstance(its, dict) else list(its)
+            for it in its:
+                idxs.append(int(it.Text[0]) - 1)
+        except Exception:
+            try:
+                idxs.append(int(itm["tree"].CurrentItem().Text[0]) - 1)
+            except Exception:
+                pass
+        return sorted(set(idxs))
+
+    def on_delete_rows(ev):
+        idxs = selected_indexes()
+        if not idxs:
+            itm["savestat"].Text = "请先在表格里选中要删除的字幕行"
+            return
+        push_undo()
+        state["cues"] = [c for i, c in enumerate(state["cues"]) if i not in idxs]
+        refresh_tree()
+        autosave()
+        itm["savestat"].Text = "已删除 %d 条" % len(idxs)
+
+    def on_undo(ev):
+        if state["undo"]:
+            state["cues"] = state["undo"].pop()
+            refresh_tree()
+            autosave()
+            itm["savestat"].Text = "已撤销"
+        itm["r_undo"].Enabled = bool(state["undo"])
 
     def on_save(ev):
         do_save()
@@ -1059,7 +1256,13 @@ def show_ui():
     win.On["upd"].Clicked = on_update
     win.On["save"].Clicked = on_save
     win.On["apply"].Clicked = on_apply
-    win.On["preview"].TextChanged = on_edit
+    win.On["tree"].ItemChanged = on_item_changed
+    win.On["tree"].ItemDoubleClicked = on_dbl
+    win.On["find"].TextChanged = on_find_changed
+    win.On["r_all"].Clicked = on_replace_all
+    win.On["r_next"].Clicked = on_find_next
+    win.On["r_del"].Clicked = on_delete_rows
+    win.On["r_undo"].Clicked = on_undo
     win.On["close"].Clicked = lambda ev: disp.ExitLoop()
     win.On["QwenAsr"].Close = lambda ev: disp.ExitLoop()
     win.Show()
