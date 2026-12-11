@@ -477,7 +477,7 @@ def text_to_cues(text):
 
 
 # ───────────────────────── 在线更新 ─────────────────────────
-VERSION = "1.1"
+VERSION = "1.2"
 UPDATE_REPO = "MearX/qwen-subtitles-resolve"  # 打包脚本会填成 "用户名/仓库名"；留空表示开发版，不更新
 SCRIPT_PATH = os.path.expanduser("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/"
                                  "Fusion/Scripts/Utility/Qwen Subtitles.py")
@@ -633,6 +633,19 @@ def import_to_pool(project, srt_path):
         return False
 
 
+def _pool_clips_for(folder, path):
+    found = []
+    for c in folder.GetClipList() or []:
+        try:
+            if os.path.abspath(c.GetClipProperty("File Path") or "") == os.path.abspath(path):
+                found.append(c)
+        except Exception:
+            pass
+    for sub in folder.GetSubFolderList() or []:
+        found += _pool_clips_for(sub, path)
+    return found
+
+
 def apply_to_timeline(srt_path, timeline_id, overwrite, rep):
     """把 SRT 放到时间线字幕轨。实测：字幕轨为空时，AppendToTimeline 会从时间线起点开始放。"""
     app = get_resolve()
@@ -657,6 +670,13 @@ def apply_to_timeline(srt_path, timeline_id, overwrite, rep):
     elif timeline.GetTrackCount("subtitle") < 1:
         timeline.AddTrack("subtitle")
     pool = project.GetMediaPool()
+    # 达芬奇按文件路径认媒体池素材：路径相同就直接复用旧片段（里面还是旧字幕）。
+    # 所以导入前先把媒体池里指向这个 SRT 的旧片段删掉（时间线上的旧字幕上面已经清了），
+    # 再导入同一个文件，拿到的就是最新内容，也不会留下冗余文件和片段。
+    stale = _pool_clips_for(pool.GetRootFolder(), srt_path)
+    if stale:
+        rep.log("删除媒体池里 %d 个旧的同名字幕片段" % len(stale))
+        pool.DeleteClips(stale)
     items = pool.ImportMedia([srt_path])
     if not items:
         raise RuntimeError("SRT 导入媒体池失败")
