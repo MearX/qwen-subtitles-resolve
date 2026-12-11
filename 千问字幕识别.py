@@ -445,6 +445,16 @@ def _ts(sec):
     return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
 
 
+def fill_gaps(cues, max_gap):
+    """每条字幕的结尾往后延到下一条的开头；只填 ≤ max_gap 秒的缝隙，更长的停顿（真正的气口）保持空着。"""
+    out = [list(c) for c in cues]
+    for i in range(len(out) - 1):
+        gap = out[i + 1][0] - out[i][1]
+        if 0 < gap <= max_gap + 1e-6:
+            out[i][1] = out[i + 1][0]
+    return [tuple(c) for c in out]
+
+
 def write_srt(cues, path):
     with open(path, "w", encoding="utf-8") as f:
         for i, (b, e, t) in enumerate(cues, 1):
@@ -477,7 +487,7 @@ def text_to_cues(text):
 
 
 # ───────────────────────── 在线更新 ─────────────────────────
-VERSION = "1.3"
+VERSION = "1.4"
 UPDATE_REPO = "MearX/qwen-subtitles-resolve"  # 打包脚本会填成 "用户名/仓库名"；留空表示开发版，不更新
 SCRIPT_PATH = os.path.expanduser("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/"
                                  "Fusion/Scripts/Utility/Qwen Subtitles.py")
@@ -898,7 +908,7 @@ def show_ui():
         return ui.LineEdit({"ID": wid, "ReadOnly": True, "Weight": 0.86})
 
     win = disp.AddWindow(
-        {"ID": "QwenAsr", "WindowTitle": "千问字幕识别", "Geometry": [200, 60, 1000, 860],
+        {"ID": "QwenAsr", "Events": {"KeyPress": True}, "WindowTitle": "千问字幕识别", "Geometry": [200, 60, 1000, 860],
          "WindowFlags": {"Window": True, "WindowStaysOnTopHint": True}},
         ui.VGroup([
             row("识别引擎", ui.ComboBox({"ID": "engine", "Weight": 0.5}),
@@ -942,9 +952,14 @@ def show_ui():
                         ui.Button({"ID": "r_all", "Text": "全部替换", "Weight": 0.15, "Enabled": False})]),
                     ui.HGroup({"ID": "frbar2", "Weight": 0}, [
                         ui.CheckBox({"ID": "remember", "Text": "记住这条替换（以后识别自动应用）", "Weight": 0.5}),
-                        ui.Button({"ID": "r_undo", "Text": "撤销", "Weight": 0.15, "Enabled": False})]),
+                        ui.Button({"ID": "r_undo", "Text": "撤销 ⌘Z", "Weight": 0.15, "Enabled": False}),
+                        ui.Button({"ID": "r_redo", "Text": "重做 ⇧⌘Z", "Weight": 0.15, "Enabled": False})]),
                 ]),
             ]),
+            ui.HGroup({"Weight": 0}, [
+                ui.CheckBox({"ID": "fill", "Text": "自动填满字幕间的缝隙（小于等于", "Checked": True, "Weight": 0.4}),
+                ui.LineEdit({"ID": "fillsec", "Text": "0.5", "Weight": 0.1, "Alignment": {"AlignHCenter": True}}),
+                ui.Label({"Text": "秒的缝隙把前一句延长到下一句开头，更长的停顿保留）", "Weight": 0.5})]),
             ui.HGroup({"Weight": 0}, [
                 ui.CheckBox({"ID": "autosave", "Text": "修改后自动保存 SRT", "Checked": True, "Weight": 0.3}),
                 ui.CheckBox({"ID": "overwrite", "Text": "覆盖字幕轨 1 已有字幕", "Checked": False, "Weight": 0.3}),
@@ -972,7 +987,7 @@ def show_ui():
     rep = Reporter(itm)
     rep.reset()
     rep._set("status", "")
-    state = {"running": False, "srt": "", "editable": False, "cues": [], "undo": [], "refreshing": False}
+    state = {"running": False, "srt": "", "editable": False, "cues": [], "undo": [], "redo": [], "refreshing": False}
 
     def ticker():
         while state["running"]:
@@ -984,6 +999,7 @@ def show_ui():
             state["srt"] = run(opts, rep)
             state["cues"] = [list(c) for c in rep.cues]
             state["undo"] = []
+            state["redo"] = []
             show_editor()
             for w in ("save", "apply", "r_all"):
                 itm[w].Enabled = True
@@ -1026,7 +1042,7 @@ def show_ui():
         rep.reset()
         state["editable"] = False
         itm["editlabel"].Text = "识别内容（实时）"
-        for w in ("save", "apply", "r_all", "r_undo"):
+        for w in ("save", "apply", "r_all", "r_undo", "r_redo"):
             itm[w].Enabled = False
         itm["go"].Enabled = False
         state["running"] = True
@@ -1072,8 +1088,10 @@ def show_ui():
 
     def push_undo():
         state["undo"].append([list(c) for c in state["cues"]])
-        del state["undo"][:-30]
+        del state["undo"][:-50]
+        state["redo"] = []
         itm["r_undo"].Enabled = True
+        itm["r_redo"].Enabled = False
 
     def do_save(quiet=False):
         if not state["srt"]:
@@ -1082,6 +1100,11 @@ def show_ui():
         if not cues:
             itm["savestat"].Text = "⚠ 没有可保存的字幕"
             return None
+        if itm["fill"].Checked:
+            try:
+                cues = fill_gaps(cues, float(itm["fillsec"].Text.strip() or 0))
+            except ValueError:
+                itm["savestat"].Text = "⚠ 缝隙秒数要填数字，这次没有填缝"
         write_srt(cues, state["srt"])
         rep.cues = cues
         itm["savestat"].Text = "已保存 %d 条  %s" % (len(cues), time.strftime("%H:%M:%S"))
@@ -1144,12 +1167,28 @@ def show_ui():
             f.write(line + "\n")
 
     def on_undo(ev):
-        if state["undo"]:
+        if state["undo"] and state["editable"]:
+            state["redo"].append([list(c) for c in state["cues"]])
             state["cues"] = state["undo"].pop()
             render()
             autosave()
-            itm["savestat"].Text = "已撤销"
+            itm["savestat"].Text = "已撤销（还能撤销 %d 步）" % len(state["undo"])
         itm["r_undo"].Enabled = bool(state["undo"])
+        itm["r_redo"].Enabled = bool(state["redo"])
+
+    def on_redo(ev):
+        if state["redo"] and state["editable"]:
+            state["undo"].append([list(c) for c in state["cues"]])
+            state["cues"] = state["redo"].pop()
+            render()
+            autosave()
+            itm["savestat"].Text = "已重做（还能重做 %d 步）" % len(state["redo"])
+        itm["r_undo"].Enabled = bool(state["undo"])
+        itm["r_redo"].Enabled = bool(state["redo"])
+
+    def on_fill_changed(ev):
+        if state["editable"]:
+            autosave()
 
     def on_save(ev):
         do_save()
@@ -1190,6 +1229,23 @@ def show_ui():
     win.On["find"].TextChanged = on_find_changed
     win.On["r_all"].Clicked = on_replace_all
     win.On["r_undo"].Clicked = on_undo
+    win.On["r_redo"].Clicked = on_redo
+
+    def on_key(ev):
+        """⌘Z 撤销、⇧⌘Z 重做（达芬奇的 Button 快捷键不生效，所以在窗口层接按键）。"""
+        try:
+            md = ev["modifiers"]
+            if not (md.get("ControlModifier") or md.get("MetaModifier")):
+                return
+            key, txt = ev["Key"], str(ev.get("Text", "") or "")
+            if key == 90 or txt.lower() == "z" or txt == "\x1a":
+                (on_redo if md.get("ShiftModifier") else on_undo)(ev)
+        except Exception:
+            pass
+
+    win.On["QwenAsr"].KeyPress = on_key
+    win.On["fill"].Clicked = on_fill_changed
+    win.On["fillsec"].EditingFinished = on_fill_changed
     win.On["close"].Clicked = lambda ev: disp.ExitLoop()
     win.On["QwenAsr"].Close = lambda ev: disp.ExitLoop()
     win.Show()
